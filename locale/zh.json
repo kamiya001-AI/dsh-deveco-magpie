@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DevEco 令牌桥",
+    "description": "把 DevEco Code 的 OAuth token 解出来推进 Magpie 网关，每 5 分钟检查一次、变了就同步；附带两个工具可查真实剩余时间和强制同步。",
+    "detail": "docs/DETAIL.md"
+  }
+}

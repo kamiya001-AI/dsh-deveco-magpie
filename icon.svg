@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="DevEco token bridge">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1f4d46"/>
+      <stop offset="1" stop-color="#0d2624"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)"/>
+  <path d="M26 24v-7a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v7" fill="none" stroke="#7be0c8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0.55"/>
+  <rect x="14" y="24" width="36" height="26" rx="6" fill="url(#bg)" stroke="#7be0c8" stroke-width="3"/>
+  <circle cx="32" cy="34" r="4" fill="#7be0c8"/>
+  <path d="M32 38v6" stroke="#7be0c8" stroke-width="3" stroke-linecap="round"/>
+  <path d="M44 11l11 5.5-11 5.5" fill="none" stroke="#f5c04e" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

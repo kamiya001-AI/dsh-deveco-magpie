@@ -1,0 +1,15 @@
+# dsh-deveco-magpie — bundle patch
+#
+# Nothing here is machine-specific on purpose: an empty path means "probe".
+# See docs/DETAIL.md for the probe order, and pin a path only for an
+# installation that lives somewhere unusual.
+- insert:
+    - id: deveco-magpie
+      name: dsh-deveco-magpie
+      config:
+        devecoRoot: ''
+        magpieBin: ''
+        agentPort: 17128
+        providerId: deveco-llm
+        minTokenGapSeconds: 300
+        syncOnStart: true

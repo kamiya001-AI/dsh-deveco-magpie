@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DevEco token bridge",
+    "description": "Unwraps the DevEco Code OAuth token and pushes it into the Magpie gateway, re-checking every 5 minutes. Two tools report the live lifetime and force a resync.",
+    "detail": "docs/DETAIL.md"
+  }
+}
