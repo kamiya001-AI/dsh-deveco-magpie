@@ -2,7 +2,7 @@
   "name": "dsh-deveco-magpie",
   "displayName": "DevEco token bridge",
   "description": "把 DevEco Code 的 OAuth token 解出来推进 Magpie 网关，每 5 分钟检查一次、变了就同步，并提供查看剩余有效期与手动同步两个工具。",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "license": "MIT",
   "author": "kamiya001-AI",

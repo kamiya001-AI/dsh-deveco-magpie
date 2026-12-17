@@ -13,3 +13,8 @@
         providerId: deveco-llm
         minTokenGapSeconds: 300
         syncOnStart: true
+        # The plugin replaces a boot-time autostart entry: no console window,
+        # started only when DSH needs it, restarted if it dies.
+        autoStartGateway: true
+        gatewayPort: 3425
+        gatewayStartTimeoutSeconds: 20

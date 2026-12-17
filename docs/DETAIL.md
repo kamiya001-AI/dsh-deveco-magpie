@@ -7,9 +7,16 @@ token 用 AES-256-GCM 封在 `auth.json` 里，Magpie 读不到，token 一过�
 ## 它做什么
 
 - **激活时同步一次**，之后每 5 分钟看一眼；token 没变就不重复推（`minTokenGapSeconds`）。
+- **网关随需启动**：激活时先探 `127.0.0.1:3425/v1/models`，没应答就
+  `spawn(magpie.com, ['serve'], { detached: true, windowsHide: true, stdio: 'ignore' })`
+  在后台拉起，轮询到应答为止；此后每 60 秒复查一次，掉线自动重启。这套动作取代了把
+  Magpie 写进 `HKCU\...\Run` 的做法——不再有开机时弹出来的那个黑窗口。
 - **`deveco_token_status`**：只读。给出真正的剩余时间（取 deveco 常驻代理 `/v2/status`
-  的内存会话）、`auth.json` 里那颗还能不能解开、Magpie 端口通不通。
+  的内存会话）、`auth.json` 里那颗还能不能解开、Magpie 端口通不通，以及网关 PID、
+  是谁起的、`/v1/models` 里有几个模型。
 - **`deveco_token_sync`**：立刻解封并推送，`force: true` 时跳过「没变就不推」的判断。
+- **`magpie_gateway`**：`status`（默认，只读）/ `start` / `stop`。`stop` 只在你显式要求时
+  杀监听端口的进程，看门狗不会自己停它。
 
 ## 为什么存活时间看代理而不是看文件
 
@@ -38,6 +45,9 @@ current key」。
 | `magpieBin` | `''`（自动探测） | Magpie CLI 启动器 |
 | `agentPort` | `17128` | deveco 代理端口 |
 | `providerId` | `deveco-llm` | 要改 key 的 provider 行 |
+| `autoStartGateway` | `true` | 网关没应答时是否由插件后台拉起 |
+| `gatewayPort` | `3425` | Magpie 网关端口 |
+| `gatewayStartTimeoutSeconds` | `20` | 拉起后等多久算失败 |
 | `minTokenGapSeconds` | `300` | 两次检查的最小间隔 |
 | `syncOnStart` | `true` | 激活时是否先同步一次 |
 

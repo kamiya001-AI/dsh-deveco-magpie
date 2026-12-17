@@ -29,9 +29,13 @@ dsh plugin add dsh-deveco-magpie
 ## 它做什么
 
 - **激活时同步一次**，之后每 5 分钟看一眼；token 没变就不重复推。
+- **网关自己起**：激活时发现 3425 没应答，就在后台拉起 `magpie serve`（无控制台窗口），
+  每 60 秒看一次，掉线自动重启。不需要再把 Magpie 塞进开机的启动项。
 - **`deveco_token_status`**：只读。给出真正有效的剩余时间（取 deveco 代理的内存会话）、
-  `auth.json` 里那颗还能不能解开、Magpie 端口通不通。
+  `auth.json` 里那颗还能不能解开、Magpie 端口通不通，以及网关的 PID 和模型数量。
 - **`deveco_token_sync`**：立刻解封并推送，`force: true` 时跳过「没变就不推」的判断。
+- **`magpie_gateway`**：看网关状态（`up`、PID、进程名、模型数、是谁起的），也能手动
+  `start` / `stop`。
 
 插件**不负责登录**。登录与 token 续签由 DevEco Code 或
 [dsh-deveco-connect](https://github.com/liudengxing/dsh-deveco-connect) 的代理完成。
@@ -63,6 +67,9 @@ dsh plugin add dsh-deveco-magpie
 | `providerId` | `deveco-llm` | 要改 key 的 Magpie provider 行 |
 | `minTokenGapSeconds` | `300` | 两次检查的最小间隔 |
 | `syncOnStart` | `true` | 激活时是否先同步一次 |
+| `autoStartGateway` | `true` | 网关没应答时是否由插件后台拉起 |
+| `gatewayPort` | `3425` | Magpie 网关端口 |
+| `gatewayStartTimeoutSeconds` | `20` | 拉起后等多久算失败 |
 
 ## 怎么读这两个数字
 

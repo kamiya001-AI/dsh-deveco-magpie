@@ -42,6 +42,9 @@ export const DEFAULTS = {
   devecoRoot: '',
   magpieBin: '',
   agentPort: 17128,
+  gatewayPort: 3425,
+  autoStartGateway: true,
+  gatewayStartTimeoutSeconds: 20,
   providerId: 'deveco-llm',
   minTokenGapSeconds: 300,
   syncOnStart: true,
@@ -83,6 +86,10 @@ function resolveConfig(config) {
     devecoRoot: findDevecoRoot(merged.devecoRoot),
     magpieBin: findMagpieBin(merged.magpieBin),
     agentPort: Number(merged.agentPort) || DEFAULTS.agentPort,
+    gatewayPort: Number(merged.gatewayPort) || DEFAULTS.gatewayPort,
+    autoStart: merged.autoStartGateway !== false,
+    gatewayStartTimeoutMs:
+      Math.max(2_000, (Number(merged.gatewayStartTimeoutSeconds) || DEFAULTS.gatewayStartTimeoutSeconds) * 1000),
     providerId: String(merged.providerId),
     gapMs: Math.max(0, Number(merged.minTokenGapSeconds) || 0) * 1000,
     syncOnStart: merged.syncOnStart !== false,
@@ -449,21 +456,136 @@ function summarize(result) {
   return output.length > 0 ? output.split('\n').slice(-3).join(' | ') : `exit ${result.code}`
 }
 
-/** Best-effort check that the gateway answers on its port. */
-async function probeGateway() {
+/**
+ * Ask the gateway on `port` whether it serves, and how many models it lists.
+ * A listening port with zero models is the signature of a gateway started with
+ * the wrong working directory (`magpie.exe` instead of `magpie.com`), so the
+ * count matters as much as `up`.
+ * @param port - the gateway's port (`gatewayPort`, 3425 by default).
+ * @param timeoutMs - how long to wait for the HTTP answer.
+ * @returns `up`, the `models` count when the body parsed, and `error` when not.
+ */
+async function probeGateway(port = 3425, timeoutMs = 3_000) {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 3_000)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const response = await fetch('http://127.0.0.1:3425/v1/models', {
+    const response = await fetch(`http://127.0.0.1:${port}/v1/models`, {
       headers: { authorization: 'Bearer magpie' },
       signal: controller.signal,
     })
-    return response.ok
-  } catch {
-    return false
+    if (!response.ok) return { up: true, error: `HTTP ${response.status}` }
+    let models
+    try {
+      const body = await response.json()
+      models = Array.isArray(body?.data) ? body.data.length : 0
+    } catch {
+      models = 0
+    }
+    return { up: true, models }
+  } catch (error) {
+    return { up: false, error: String(error?.message ?? error) }
   } finally {
     clearTimeout(timer)
   }
+}
+
+/**
+ * PID that is LISTENING on `port`, read from netstat.
+ * The gateway is a plain child process, not a service, so this is the only
+ * portable way to name it without a platform API.
+ * @param port - the TCP port to look for.
+ * @returns the listening PID, or 0 when nothing listens (or on non-Windows).
+ */
+function gatewayPid(port) {
+  if (process.platform !== 'win32') return 0
+  const result = spawnSync('netstat', ['-ano', '-p', 'tcp'], {
+    encoding: 'utf8', windowsHide: true, timeout: 5_000,
+  })
+  if (typeof result.stdout !== 'string') return 0
+  const needle = `:${port}`
+  for (const line of result.stdout.split('\n')) {
+    const columns = line.trim().split(/\s+/)
+    if (columns.length < 5) continue
+    if (!columns[1].endsWith(needle)) continue
+    if (!/^listening$/i.test(columns[3])) continue
+    const pid = Number(columns[4])
+    if (Number.isFinite(pid) && pid > 0) return pid
+  }
+  return 0
+}
+
+/** Executable name behind `pid`, best effort — used only to describe the status. */
+function processLabel(pid) {
+  if (process.platform !== 'win32' || !(pid > 0)) return undefined
+  const result = spawnSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
+    encoding: 'utf8', windowsHide: true, timeout: 5_000,
+  })
+  const line = String(result.stdout ?? '').trim().split('\n')[0] ?? ''
+  const match = /^"([^"]+)"/.exec(line)
+  return match === null ? undefined : match[1]
+}
+
+/**
+ * Launch the gateway in the background, detached from DSH.
+ * `windowsHide` plus `stdio: 'ignore'` is what keeps the console window out of
+ * the user's face; `detached` keeps it alive after DSH exits.
+ * @param bin - the `magpie.com` launcher (the `.com` shim picks the right data dir).
+ * @param port - the port to wait for.
+ * @param timeoutMs - how long to wait for the port to start answering.
+ * @returns whether it came up, the PID when known, and the failure reason.
+ */
+async function startGateway(bin, port, timeoutMs) {
+  if (typeof bin !== 'string' || bin === '') {
+    return { started: false, error: 'magpieBin is not resolved; set it in the plugin config' }
+  }
+  const existing = gatewayPid(port)
+  if (existing > 0) return { started: false, already: true, pid: existing }
+  let child
+  try {
+    child = spawn(bin, ['serve'], {
+      cwd: dirname(bin),
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+  } catch (error) {
+    return { started: false, error: String(error?.message ?? error) }
+  }
+  let spawnError = ''
+  child.on('error', error => { spawnError = String(error?.message ?? error) })
+  child.on('exit', () => {})
+  child.unref()
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 400))
+    if (spawnError !== '') return { started: false, error: spawnError }
+    const probe = await probeGateway(port, 1_500)
+    if (probe.up) return { started: true, pid: gatewayPid(port) || child.pid, models: probe.models }
+  }
+  return { started: false, error: `gateway did not answer on port ${port} within ${Math.round(timeoutMs / 1000)}s` }
+}
+
+/**
+ * Stop the process that listens on `port`.
+ * Only ever called for an explicit user request: killing a gateway another
+ * tool started would break that tool without warning.
+ * @param port - the port whose listener should be killed.
+ * @returns whether a process was killed and which PID it was.
+ */
+async function stopGateway(port) {
+  const pid = gatewayPid(port)
+  if (pid === 0) return { stopped: false, error: 'nothing is listening' }
+  const result = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+    encoding: 'utf8', windowsHide: true, timeout: 10_000,
+  })
+  if (result.status !== 0) {
+    return { stopped: false, pid, error: `${result.stderr || result.stdout || 'taskkill failed'}`.trim() }
+  }
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 300))
+    if (!(await probeGateway(port, 1_000)).up) return { stopped: true, pid }
+  }
+  return { stopped: true, pid }
 }
 
 /**
@@ -511,6 +633,56 @@ export function apply(ctx, config) {
   }
   let lastSyncAt = 0
   let lastLocalSeen = ''
+
+  /**
+   * Who is currently holding the gateway port. `external` means something other
+   * than this plugin started it (a manual `magpie serve`, another tool), and the
+   * watchdog leaves it alone unless it disappears.
+   */
+  const gateway = { owner: 'none', pid: 0, startedAt: 0, lastError: '', lastCheck: 0 }
+
+  const warn = message => {
+    if (ctx.logger?.warn) ctx.logger.warn(message)
+    else console.warn(message)
+  }
+
+  /**
+   * Make sure the gateway answers, starting it when it does not and
+   * `autoStartGateway` is on.
+   * @param reason - where the check came from, for the log line.
+   * @returns the probe result plus `started`/`error`.
+   */
+  async function ensureGateway(reason) {
+    gateway.lastCheck = Date.now()
+    const probe = await probeGateway(resolved.gatewayPort)
+    if (probe.up) {
+      if (gateway.owner === 'none') {
+        gateway.owner = 'external'
+        gateway.pid = gatewayPid(resolved.gatewayPort)
+        gateway.lastError = ''
+      }
+      return { ...probe, started: false }
+    }
+    if (!resolved.autoStart) {
+      gateway.owner = 'none'
+      gateway.pid = 0
+      return { up: false, started: false, error: 'autoStartGateway is off' }
+    }
+    const started = await startGateway(resolved.magpieBin, resolved.gatewayPort, resolved.gatewayStartTimeoutMs)
+    if (started.started) {
+      gateway.owner = 'plugin'
+      gateway.pid = started.pid ?? 0
+      gateway.startedAt = Date.now()
+      gateway.lastError = ''
+      const msg = `deveco-magpie: gateway started (pid ${gateway.pid}) on port ${resolved.gatewayPort} for ${reason}`
+      if (ctx.logger?.info) ctx.logger.info(msg); else console.log(msg)
+    } else {
+      gateway.lastError = started.error ?? 'unknown failure'
+      gateway.pid = gatewayPid(resolved.gatewayPort)
+      if (!started.already) warn(`deveco-magpie: gateway did not start (${reason}): ${gateway.lastError}`)
+    }
+    return { up: started.started || started.already === true, started: started.started === true, pid: gateway.pid, error: started.error }
+  }
 
   /**
    * Bring Magpie's copy of the token up to date when the local one is newer.
@@ -566,6 +738,9 @@ export function apply(ctx, config) {
           fileExpiresAt: { type: 'string' },
           fileMinutesLeft: { type: 'number' },
           gatewayUp: { type: 'boolean' },
+          gatewayPid: { type: 'number' },
+          gatewayOwner: { type: 'string' },
+          gatewayModels: { type: 'number' },
           providerId: { type: 'string' },
           lastSyncAt: { type: 'string' },
           error: { type: 'string' },
@@ -576,6 +751,7 @@ export function apply(ctx, config) {
     async execute() {
       const now = Date.now()
       const proxy = await probeProxy(resolved.agentPort)
+      const gatewayProbe = await probeGateway(resolved.gatewayPort)
       let readable = true
       let fileExpires
       let error
@@ -597,7 +773,12 @@ export function apply(ctx, config) {
           fileExpiresAt: new Date(fileExpires).toISOString(),
           fileMinutesLeft: Math.round((fileExpires - now) / 60_000),
         },
-        gatewayUp: await probeGateway(),
+        gatewayUp: gatewayProbe.up,
+        ...gatewayProbe.up ? {
+          gatewayPid: gatewayPid(resolved.gatewayPort),
+          gatewayOwner: gateway.owner,
+        } : {},
+        ...gatewayProbe.models === undefined ? {} : { gatewayModels: gatewayProbe.models },
         providerId: resolved.providerId,
         ...lastSyncAt === 0 ? {} : { lastSyncAt: new Date(lastSyncAt).toISOString() },
         ...error === undefined ? {} : { error: proxy.error ?? error },
@@ -647,19 +828,114 @@ export function apply(ctx, config) {
     presentCall: () => ({ card: 'generic', title: 'Sync DevEco token to Magpie', kind: 'other' }),
   })))
 
-  if (resolved.syncOnStart) {
-    // Activation must not wait on a subprocess: the first model request only
-    // needs the key when it is actually sent.
-    sync(false).then(report => {
-      if (!report.synced && report.reason !== 'unchanged') {
-        const msg = `deveco-magpie: initial sync skipped (${report.reason}): ${report.error ?? ''}`
-        if (ctx.logger?.warn) ctx.logger.warn(msg); else console.warn(msg)
+  ctx.effect(() => tools.register(defineTool({
+    name: 'magpie_gateway',
+    host: 'independent',
+    description:
+      'Show whether the Magpie gateway is up and who is running it, start it in the background without a '
+      + 'console window, or stop it. Status is the default action and is read-only; start is a no-op when '
+      + 'the port already answers.',
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['status', 'start', 'stop'],
+        description: 'status (default) reports; start launches `magpie serve` detached; stop kills the listener.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['up', 'port', 'autoStart', 'owner'],
+        properties: {
+          up: { type: 'boolean' },
+          port: { type: 'number' },
+          autoStart: { type: 'boolean' },
+          owner: { type: 'string' },
+          pid: { type: 'number' },
+          process: { type: 'string' },
+          models: { type: 'number' },
+          binary: { type: 'string' },
+          startedAt: { type: 'string' },
+          providerId: { type: 'string' },
+          error: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args) {
+      const action = ['start', 'stop'].includes(args?.action) ? args.action : 'status'
+      if (action === 'stop') {
+        const stopped = await stopGateway(resolved.gatewayPort)
+        if (stopped.stopped) {
+          gateway.owner = 'none'
+          gateway.pid = 0
+          gateway.startedAt = 0
+        }
+        return {
+          up: !stopped.stopped,
+          port: resolved.gatewayPort,
+          autoStart: resolved.autoStart,
+          owner: gateway.owner,
+          ...stopped.pid === undefined ? {} : { pid: stopped.pid },
+          providerId: resolved.providerId,
+          ...stopped.error === undefined ? {} : { error: stopped.error },
+        }
       }
-    }, error => {
-      const msg = `deveco-magpie: initial sync failed: ${String(error?.message ?? error)}`
-      if (ctx.logger?.warn) ctx.logger.warn(msg); else console.warn(msg)
-    })
-  }
+      if (action === 'start') await ensureGateway('magpie_gateway start')
+      else if (gateway.lastCheck === 0) await ensureGateway('magpie_gateway status')
+      const probe = await probeGateway(resolved.gatewayPort)
+      const pid = gatewayPid(resolved.gatewayPort)
+      return {
+        up: probe.up,
+        port: resolved.gatewayPort,
+        autoStart: resolved.autoStart,
+        owner: probe.up ? (gateway.owner === 'none' ? 'external' : gateway.owner) : 'none',
+        ...pid > 0 ? { pid } : {},
+        ...processLabel(pid) === undefined ? {} : { process: processLabel(pid) },
+        ...probe.models === undefined ? {} : { models: probe.models },
+        ...resolved.magpieBin === '' ? {} : { binary: resolved.magpieBin },
+        ...gateway.startedAt === 0 ? {} : { startedAt: new Date(gateway.startedAt).toISOString() },
+        providerId: resolved.providerId,
+        ...probe.error === undefined && gateway.lastError === '' ? {} : { error: probe.error ?? gateway.lastError },
+      }
+    },
+    presentCall: (_args, _value) => ({ card: 'generic', title: 'Magpie gateway', kind: 'read' }),
+  })))
+
+  // Bring the gateway up on activation, then keep an eye on it: a crashed or
+  // manually stopped gateway would otherwise only surface as a failed request.
+  ensureGateway('activation').then(async result => {
+    if (!result.up || !resolved.syncOnStart) return
+    const report = await sync(false)
+    if (!report.synced && report.reason !== 'unchanged') {
+      warn(`deveco-magpie: initial sync skipped (${report.reason}): ${report.error ?? ''}`)
+    }
+  }).catch(error => {
+    warn(`deveco-magpie: activation check failed: ${String(error?.message ?? error)}`)
+  })
+
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      probeGateway(resolved.gatewayPort).then(probe => {
+        gateway.lastCheck = Date.now()
+        if (probe.up) {
+          if (gateway.owner === 'none') {
+            gateway.owner = 'external'
+            gateway.pid = gatewayPid(resolved.gatewayPort)
+          }
+          return
+        }
+        if (!resolved.autoStart) return
+        warn('deveco-magpie: gateway stopped answering; restarting it')
+        ensureGateway('watchdog').catch(error => {
+          warn(`deveco-magpie: watchdog failed: ${String(error?.message ?? error)}`)
+        })
+      }, () => {})
+    }, 60_000)
+    timer.unref?.()
+    return () => clearInterval(timer)
+  })
 }
 
 /**
@@ -675,4 +951,7 @@ function defineTool(definition) {
 }
 
 // Exported for selftest.mjs and for scripts that only need the unwrap.
-export { readDevecoToken, readExpiry, decryptRecord, resolveConfig }
+export {
+  readDevecoToken, readExpiry, decryptRecord, resolveConfig,
+  probeGateway, gatewayPid, startGateway, stopGateway, processLabel,
+}
